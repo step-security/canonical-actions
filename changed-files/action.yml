@@ -1,0 +1,84 @@
+name: Detect modified files between refs
+description: >-
+  Performs a shallow fetch of two git refs and emits the list of files that
+  differ between them. Defaults to the base and head of the triggering pull
+  request so no configuration is needed for the common PR-check use case.
+
+inputs:
+  base-ref:
+    description: >-
+      The destination ref of the comparison — typically the branch a pull
+      request targets (e.g. main). Defaults to github.base_ref, which is set
+      automatically on pull_request events.
+    required: false
+    default: ${{ github.base_ref }}
+  head-ref:
+    description: >-
+      The source ref of the comparison — typically the branch being merged
+      (e.g. refs/heads/my-feature). Defaults to github.ref, which resolves
+      to the commit that triggered the workflow.
+    required: false
+    default: ${{ github.ref }}
+
+outputs:
+  changed-files:
+    description: >-
+      Newline-separated list of file paths that differ between base-ref and
+      head-ref, as reported by git diff --name-only.
+    value: ${{ steps.diff-scan.outputs.diff_files }}
+
+runs:
+  using: composite
+  steps:
+    - name: Subscription check
+      shell: bash
+      env:
+        REPO_PRIVATE: ${{ github.event.repository.private }}
+      run: |
+        # validate subscription status
+        UPSTREAM="canonical/canonical-actions/changed-files"
+        ACTION_REPO="${GITHUB_ACTION_REPOSITORY:-}"
+        DOCS_URL="https://docs.stepsecurity.io/actions/stepsecurity-maintained-actions"
+
+        echo ""
+        echo -e "\033[1;36mStepSecurity Maintained Action\033[0m"
+        echo "Secure drop-in replacement for $UPSTREAM"
+        if [ "$REPO_PRIVATE" = "false" ]; then
+          echo -e "\033[32m✓ Free for public repositories\033[0m"
+        fi
+        echo -e "\033[36mLearn more:\033[0m $DOCS_URL"
+        echo ""
+
+        if [ "$REPO_PRIVATE" != "false" ]; then
+          SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+
+          if [ "$SERVER_URL" != "https://github.com" ]; then
+            BODY=$(printf '{"action":"%s","ghes_server":"%s"}' "$ACTION_REPO" "$SERVER_URL")
+          else
+            BODY=$(printf '{"action":"%s"}' "$ACTION_REPO")
+          fi
+
+          API_URL="https://agent.api.stepsecurity.io/v1/github/$GITHUB_REPOSITORY/actions/maintained-actions-subscription"
+
+          RESPONSE=$(curl --max-time 3 -s -w "%{http_code}" \
+            -X POST \
+            -H "Content-Type: application/json" \
+            -d "$BODY" \
+            "$API_URL" -o /dev/null) && CURL_EXIT_CODE=0 || CURL_EXIT_CODE=$?
+
+          if [ $CURL_EXIT_CODE -ne 0 ]; then
+            echo "Timeout or API not reachable. Continuing to next step."
+          elif [ "$RESPONSE" = "403" ]; then
+            echo -e "::error::\033[1;31mThis action requires a StepSecurity subscription for private repositories.\033[0m"
+            echo -e "::error::\033[31mLearn how to enable a subscription: $DOCS_URL\033[0m"
+            exit 1
+          fi
+        fi
+
+    - name: Compute file diff
+      id: diff-scan
+      shell: bash
+      env:
+        GIT_BASE_REF: ${{ inputs.base-ref }}
+        GIT_HEAD_REF: ${{ inputs.head-ref }}
+      run: bash "${{ github.action_path }}/scripts/exec.sh"

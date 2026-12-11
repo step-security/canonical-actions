@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  pull_request:
+    paths:
+      - 'changed-files/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changed-files:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run action
+        id: action
+        uses: ./changed-files
+
+      - name: Assert changed-files/action.yml is detected
+        run: |
+          python3 - <<'EOF'
+          import os, sys
+          output = os.environ.get("ACTION_OUTPUT", "")
+          target = "changed-files/action.yml"
+          found = any(line.strip() == target for line in output.splitlines())
+          if found:
+              print(f"[ok] {target} detected in output")
+          else:
+              print(f"[fail] {target} not found in output")
+              print(f"Output was:\n{output}")
+              sys.exit(1)
+          EOF
+        env:
+          ACTION_OUTPUT: ${{ steps.action.outputs.changed-files }}

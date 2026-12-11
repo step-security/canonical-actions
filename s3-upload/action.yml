@@ -1,0 +1,49 @@
+name: 'Push build artifact to S3'
+description: >-
+  Copies a single file to an S3 bucket under an optional key prefix,
+  applies the requested storage class and ACL, then emits the resulting
+  object URL as a step output. Requires AWS_ACCESS_KEY_ID and
+  AWS_SECRET_ACCESS_KEY to be present in the job environment.
+branding:
+  icon: 'upload-cloud'
+  color: 'green'
+
+inputs:
+  path:
+    description: >-
+      Filesystem path to the file that should be uploaded.
+      Relative paths are resolved from the workspace root.
+    required: true
+  bucket:
+    description: >-
+      Name of the target S3 bucket. The bucket must already exist and the
+      provided credentials must have s3:PutObject permission on it.
+    required: true
+  prefix:
+    description: >-
+      Optional key prefix prepended to the filename inside the bucket
+      (e.g. "releases/1.0"). Leave empty to place the object at the bucket root.
+    required: false
+    default: ''
+  public:
+    description: >-
+      When set to true, the object is uploaded with a public-read ACL,
+      making it accessible to anyone with the URL.
+    required: false
+    default: false
+  storage-class:
+    description: >-
+      S3 storage class applied to the object. Accepts any value supported by
+      the AWS CLI (e.g. STANDARD, STANDARD_IA, ONEZONE_IA, GLACIER).
+    required: false
+    default: 'STANDARD_IA'
+
+outputs:
+  url:
+    description: >-
+      Virtual-hosted-style HTTPS URL of the uploaded object,
+      e.g. https://my-bucket.s3.us-east-1.amazonaws.com/releases/file.tar.gz
+
+runs:
+  using: 'node24'
+  main: 'dist/index.js'
