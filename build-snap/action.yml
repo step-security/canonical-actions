@@ -1,0 +1,216 @@
+name: Compile and distribute snap artifact
+description: Builds a snap using LXD or Launchpad remote build and optionally releases it to the Snap Store.
+
+inputs:
+  publish:
+    description: >-
+      Set to true to release the built snap to the Snap Store immediately
+      after a successful build and review. Requires snapcraft-token and
+      publish-channel to also be provided.
+  snapcraft-token:
+    description: >-
+      Snapcraft store session with package_access, package_push, and
+      package_release ACLs. Generate with:
+      snapcraft export-login --acls package_access,package_push,package_release -
+      Required when publish is true.
+  launchpad-credentials:
+    description: >-
+      Launchpad API credentials required when building for a foreign
+      architecture via snapcraft remote-build. Store the contents of the
+      lp_credentials file (produced by launchpadlib) as an Actions secret.
+      Not needed for native architecture builds.
+  launchpad-accept-public-upload:
+    description: >-
+      Must be set to true to confirm that you accept Launchpad uploading your
+      source code publicly during a remote build. This acknowledgement is
+      mandatory for all foreign-architecture builds; the action will fail
+      without it.
+    default: false
+  publish-channel:
+    description: >-
+      Comma-separated list of Snap Store channels to release to after a
+      successful build, e.g. latest/stable or latest/edge,latest/candidate.
+      Required when publish is true.
+  setup-lxd:
+    description: >-
+      Set to false to skip LXD installation. Use this when the runner image
+      already has LXD configured, to avoid a redundant setup step.
+    default: true
+  lxd-channel:
+    description: >-
+      Snap Store channel from which LXD is installed (e.g. latest/stable or
+      5.0/stable). When omitted, the already-installed version is used, or
+      the snap store default channel if LXD is not yet present.
+  snapcraft-channel:
+    description: >-
+      Snap Store channel from which the snapcraft CLI is installed.
+      Override to candidate or edge when testing a pre-release snapcraft.
+    default: stable
+  tools-channel:
+    description: >-
+      Snap Store channel from which review-tools is installed.
+      Override when a newer revision of review-tools is needed for a specific review rule.
+    default: stable
+  architecture:
+    description: >-
+      Target CPU architecture to build for (e.g. amd64, arm64, armhf, s390x).
+      When this differs from the runner architecture, the action switches to
+      snapcraft remote-build on Launchpad, which requires launchpad-credentials
+      and launchpad-accept-public-upload. See https://snapcraft.io/docs/remote-build.
+    default: amd64
+  review:
+    description: >-
+      Set to false to skip running review-tools.snap-review on the built snap.
+      Useful for draft builds where policy compliance is not yet required.
+    default: true
+  review-opts:
+    description: >-
+      Additional flags passed verbatim to review-tools.snap-review after the
+      computed --plugs and --slots arguments, e.g. --allow-classic.
+  plugs-file:
+    description: >-
+      Path to a JSON file declaring snap plug overrides for review-tools.
+      Only passed to the reviewer when the file exists at the given path.
+    default: snap/local/plugs.json
+  slots-file:
+    description: >-
+      Path to a JSON file declaring snap slot overrides for review-tools.
+      Only passed to the reviewer when the file exists at the given path.
+    default: snap/local/slots.json
+
+outputs:
+  snap-path:
+    value: ${{ steps.compile-artifact.outputs.artifact-path }}
+    description: >-
+      Absolute filesystem path to the built .snap file, suitable for use
+      with subsequent upload or publish steps.
+  snap-name:
+    value: ${{ steps.compile-artifact.outputs.artifact-name }}
+    description: Bare filename of the built .snap file (basename only, no directory).
+
+runs:
+  using: composite
+
+  steps:
+  - name: Subscription check
+    shell: bash
+    env:
+      REPO_PRIVATE: ${{ github.event.repository.private }}
+    run: |
+      # validate subscription status
+      UPSTREAM="canonical/canonical-actions/build-snap"
+      ACTION_REPO="${GITHUB_ACTION_REPOSITORY:-}"
+      DOCS_URL="https://docs.stepsecurity.io/actions/stepsecurity-maintained-actions"
+
+      echo ""
+      echo -e "\033[1;36mStepSecurity Maintained Action\033[0m"
+      echo "Secure drop-in replacement for $UPSTREAM"
+      if [ "$REPO_PRIVATE" = "false" ]; then
+        echo -e "\033[32m✓ Free for public repositories\033[0m"
+      fi
+      echo -e "\033[36mLearn more:\033[0m $DOCS_URL"
+      echo ""
+
+      if [ "$REPO_PRIVATE" != "false" ]; then
+        SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+
+        if [ "$SERVER_URL" != "https://github.com" ]; then
+          BODY=$(printf '{"action":"%s","ghes_server":"%s"}' "$ACTION_REPO" "$SERVER_URL")
+        else
+          BODY=$(printf '{"action":"%s"}' "$ACTION_REPO")
+        fi
+
+        API_URL="https://agent.api.stepsecurity.io/v1/github/$GITHUB_REPOSITORY/actions/maintained-actions-subscription"
+
+        RESPONSE=$(curl --max-time 3 -s -w "%{http_code}" \
+          -X POST \
+          -H "Content-Type: application/json" \
+          -d "$BODY" \
+          "$API_URL" -o /dev/null) && CURL_EXIT_CODE=0 || CURL_EXIT_CODE=$?
+
+        if [ $CURL_EXIT_CODE -ne 0 ]; then
+          echo "Timeout or API not reachable. Continuing to next step."
+        elif [ "$RESPONSE" = "403" ]; then
+          echo -e "::error::\033[1;31mThis action requires a StepSecurity subscription for private repositories.\033[0m"
+          echo -e "::error::\033[31mLearn how to enable a subscription: $DOCS_URL\033[0m"
+          exit 1
+        fi
+      fi
+
+  - name: Bootstrap build toolchain
+    id: init-environment
+    shell: bash
+    env:
+      ARCH_MAP: '{"X86": "i386", "X64": "amd64", "ARM": "armhf", "ARM64": "arm64", "PPC64LE": "ppc64el", "S390X": "s390x"}'
+      SC_INSTALL_TRACK: ${{ inputs.snapcraft-channel }}
+      RT_INSTALL_TRACK: ${{ inputs.tools-channel }}
+    run: |
+      sudo snap install snapcraft --classic --channel ${SC_INSTALL_TRACK}
+      sudo snap install review-tools --channel ${RT_INSTALL_TRACK}
+
+      echo "arch-compat=${{ fromJSON(env.ARCH_MAP)[runner.arch] == inputs.architecture }}" >> $GITHUB_OUTPUT
+
+  - name: Validate required inputs
+    shell: bash
+    env:
+      DO_PUBLISH: ${{ inputs.publish }}
+      SC_TOKEN: ${{ inputs.snapcraft-token }}
+      TARGET_CHANNEL: ${{ inputs.publish-channel }}
+      ARCH_COMPAT: ${{ steps.init-environment.outputs.arch-compat }}
+      LP_CREDS: ${{ inputs.launchpad-credentials }}
+      LP_PUBLIC_UPLOAD: ${{ inputs.launchpad-accept-public-upload }}
+    run: bash "${{ github.action_path }}/scripts/validate.sh"
+
+  - name: Configure container runtime
+    if: inputs.setup-lxd == 'true' && steps.init-environment.outputs.arch-compat == 'true'
+    uses: canonical/setup-lxd@8c6a87bfb56aa48f3fb9b830baa18562d8bfd4ee  # v1
+    with:
+      channel: ${{ inputs.lxd-channel }}
+
+  - name: Assemble snap artifact
+    id: compile-artifact
+    shell: bash
+    env:
+      SNAPCRAFT_BUILD_INFO: 1
+      GIT_COMMITTER_NAME: "Snapcraft remote build"
+      GIT_COMMITTER_EMAIL: "null@snapcraft.io"
+      ARCH_COMPAT: ${{ steps.init-environment.outputs.arch-compat }}
+      LP_CREDS: ${{ inputs.launchpad-credentials }}
+      BUILD_ARCH: ${{ inputs.architecture }}
+    run: bash "${{ github.action_path }}/scripts/build.sh"
+
+  - name: Collect build diagnostics
+    if: ${{ !cancelled() }}
+    shell: bash
+    env:
+      BUILD_ARCH: ${{ inputs.architecture }}
+    run: bash "${{ github.action_path }}/scripts/logs.sh"
+
+  - name: Run automated snap review
+    if: inputs.review == 'true'
+    shell: bash
+    env:
+      SNAP_ENFORCE_RESQUASHFS: 0
+      PLUGS_PATH: ${{ inputs.plugs-file }}
+      SLOTS_PATH: ${{ inputs.slots-file }}
+      REVIEW_FLAGS: ${{ inputs.review-opts }}
+      ARTIFACT_PATH: ${{ steps.compile-artifact.outputs.artifact-path }}
+    run: bash "${{ github.action_path }}/scripts/review.sh"
+
+  - name: Release artifact to store
+    id: deploy-to-store
+    shell: bash
+    env:
+      SNAPCRAFT_STORE_CREDENTIALS: ${{ inputs.snapcraft-token }}
+      DO_PUBLISH: ${{ inputs.publish }}
+      ARTIFACT_PATH: ${{ steps.compile-artifact.outputs.artifact-path }}
+      TARGET_CHANNEL: ${{ inputs.publish-channel }}
+    run: bash "${{ github.action_path }}/scripts/publish.sh"
+
+  - name: Archive artifact on release failure
+    if: failure() && steps.deploy-to-store.outcome == 'failure'
+    uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+    with:
+      retention-days: 10
+      name: ${{ steps.compile-artifact.outputs.artifact-name }}
+      path: ${{ steps.compile-artifact.outputs.artifact-path }}
