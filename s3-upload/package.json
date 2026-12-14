@@ -16,7 +16,7 @@
     "axios": "^1.7.0"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.12",
     "@vercel/ncc": "^0.38.3",
     "typescript": "^5.7.0"
   },
